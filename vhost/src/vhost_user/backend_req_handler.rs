@@ -1240,9 +1240,31 @@ fn get_socket_opt(fd: BorrowedFd<'_>, opt: libc::c_int) -> std::io::Result<libc:
     }
 }
 
+// Read the socket's family with getsockname(2), which, unlike SO_DOMAIN, every Unix has.
+fn get_socket_domain(fd: BorrowedFd<'_>) -> std::io::Result<libc::c_int> {
+    // SAFETY: `sockaddr_storage` is plain data, valid when zeroed.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid descriptor for the duration of the call, and
+    //   `addr` is a writable buffer of `len` bytes.
+    let rc = unsafe {
+        libc::getsockname(
+            fd.as_raw_fd(),
+            std::ptr::addr_of_mut!(addr).cast::<libc::sockaddr>(),
+            std::ptr::addr_of_mut!(len),
+        )
+    };
+
+    if rc == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(libc::c_int::from(addr.ss_family))
+    }
+}
+
 // Validate that the given file descriptor is an AF_UNIX SOCK_STREAM socket.
 fn validate_unix_stream_socket_fd(fd: BorrowedFd<'_>) -> Result<()> {
-    let domain = get_socket_opt(fd, libc::SO_DOMAIN).map_err(Error::InvalidSocketFd)?;
+    let domain = get_socket_domain(fd).map_err(Error::InvalidSocketFd)?;
     if domain != libc::AF_UNIX {
         return Err(Error::NotUnixSocket);
     }

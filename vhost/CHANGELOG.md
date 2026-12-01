@@ -6,6 +6,7 @@
 ### Changed
 ### Deprecated
 ### Fixed
+- [[#390]](https://github.com/rust-vmm/vhost/pull/390) Fix building the `vhost-user-backend` feature on macOS.
 
 ## v0.18.1
 
