@@ -173,7 +173,7 @@ impl<H: MsgHeader> Endpoint<H> {
                 Ok(0) => return Ok(data_sent),
                 Ok(n) => data_sent += n,
                 Err(e) => match e {
-                    Error::SocketRetry(_) => {}
+                    Error::SocketRetry(ref err) if err.kind() == ErrorKind::Interrupted => {}
                     _ => return Err(e),
                 },
             }
@@ -404,7 +404,7 @@ impl<H: MsgHeader> Endpoint<H> {
                     data_read += n;
                 }
                 Err(e) => match e {
-                    Error::SocketRetry(_) => {}
+                    Error::SocketRetry(ref err) if err.kind() == ErrorKind::Interrupted => {}
                     _ => return Err(e),
                 },
             }
