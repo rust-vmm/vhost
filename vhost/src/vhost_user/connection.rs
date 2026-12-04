@@ -627,6 +627,67 @@ mod tests {
     use vmm_sys_util::rand::rand_alphanumerics;
     use vmm_sys_util::tempfile::TempFile;
 
+    #[test]
+    fn socket_read_timeout_is_not_retried_after_a_partial_header() {
+        use std::time::{Duration, Instant};
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        peer.write_all(&[1]).unwrap();
+        // Release the peer promptly on success, and bound the old retry loop.
+        let (release_peer, wait_for_release) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(1));
+            drop(peer);
+        });
+        let mut endpoint = Endpoint::<VhostUserMsgHeader<FrontendReq>>::from_stream(socket);
+        let start = Instant::now();
+        let result = endpoint.recv_header();
+        let elapsed = start.elapsed();
+        drop(release_peer);
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(Error::SocketRetry(ref error)) if error.kind() == ErrorKind::WouldBlock)
+        );
+        assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
+    }
+
+    #[test]
+    fn socket_write_timeout_is_not_retried_when_the_peer_stops_reading() {
+        use std::time::{Duration, Instant};
+
+        let (mut socket, peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        loop {
+            match socket.write(&[0; 8192]) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let (release_peer, wait_for_release) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(1));
+            drop(peer);
+        });
+        let mut endpoint = Endpoint::<VhostUserMsgHeader<FrontendReq>>::from_stream(socket);
+        let start = Instant::now();
+        let result = endpoint.send_iovec_all(&[&[1]], None);
+        let elapsed = start.elapsed();
+        drop(release_peer);
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(Error::SocketRetry(ref error)) if error.kind() == ErrorKind::WouldBlock)
+        );
+        assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
+    }
+
     fn temp_path() -> PathBuf {
         PathBuf::from(format!(
             "/tmp/vhost_test_{}",
