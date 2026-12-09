@@ -668,6 +668,7 @@ pub mod tests {
         acked_features: u64,
         exit_event_fds: Vec<(EventConsumer, EventNotifier)>,
         stop_calls: usize,
+        fail_events: bool,
     }
 
     impl MockVhostBackend {
@@ -678,6 +679,7 @@ pub mod tests {
                 acked_features: 0,
                 exit_event_fds: vec![],
                 stop_calls: 0,
+                fail_events: false,
             };
 
             // Create a event_fd for each thread. We make it NONBLOCKing in
@@ -699,6 +701,10 @@ pub mod tests {
 
         pub fn stop_calls(&self) -> usize {
             self.stop_calls
+        }
+
+        pub fn set_fail_events(&mut self, fail: bool) {
+            self.fail_events = fail;
         }
 
         pub fn set_exit_event(
@@ -795,6 +801,9 @@ pub mod tests {
             _vrings: &[VringRwLock],
             _thread_id: usize,
         ) -> Result<()> {
+            if self.fail_events {
+                return Err(std::io::Error::other("event handling failed"));
+            }
             self.events += 1;
 
             Ok(())

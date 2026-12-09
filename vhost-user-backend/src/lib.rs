@@ -26,7 +26,7 @@ mod backend;
 pub use self::backend::{VhostUserBackend, VhostUserBackendMut};
 
 mod event_loop;
-pub use self::event_loop::VringEpollHandler;
+pub use self::event_loop::{VringEpollError, VringEpollHandler};
 
 mod handler;
 pub use self::handler::VhostUserHandlerError;
@@ -73,6 +73,8 @@ pub enum Error {
     WaitDaemon(std::boxed::Box<dyn std::any::Any + std::marker::Send>),
     /// Failed handling a vhost-user request.
     HandleRequest(VhostUserError),
+    /// A vring worker thread stopped on an error.
+    VringWorker(Arc<VringEpollError>),
 }
 
 impl Display for Error {
@@ -89,6 +91,7 @@ impl Display for Error {
             Error::StartDaemon(e) => write!(f, "failed to start daemon: {e}"),
             Error::WaitDaemon(_e) => write!(f, "failed to wait for daemon exit"),
             Error::HandleRequest(e) => write!(f, "failed to handle request: {e}"),
+            Error::VringWorker(e) => write!(f, "vring worker failed: {e}"),
         }
     }
 }
@@ -99,6 +102,51 @@ pub type Result<T> = std::result::Result<T, Error>;
 struct ConnectionState {
     conn: UnixStream,
     shutdown_requested: AtomicBool,
+}
+
+/// Lets the vring worker threads report a failure to the daemon.
+///
+/// A worker that stops on an error can no longer serve its queues, so the failure closes the
+/// current connection and is returned from [`VhostUserDaemon::wait`].
+#[derive(Default)]
+pub(crate) struct WorkerMonitor {
+    state: Mutex<WorkerMonitorState>,
+}
+
+#[derive(Default)]
+struct WorkerMonitorState {
+    conn: Option<Arc<ConnectionState>>,
+    error: Option<Arc<VringEpollError>>,
+}
+
+impl WorkerMonitor {
+    pub(crate) fn worker_failed(&self, error: VringEpollError) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(conn) = state.conn.as_ref() {
+            let _ = conn.conn.shutdown(Shutdown::Both);
+        }
+        state.error.get_or_insert_with(|| Arc::new(error));
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.state.lock().unwrap().error.as_ref() {
+            Some(error) => Err(Error::VringWorker(error.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn attach(&self, conn: Arc<ConnectionState>) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = state.error.as_ref() {
+            return Err(Error::VringWorker(error.clone()));
+        }
+        state.conn = Some(conn);
+        Ok(())
+    }
+
+    fn detach(&self) {
+        self.state.lock().unwrap().conn = None;
+    }
 }
 
 /// Thread-safe handle to request shutdown of a running [`VhostUserDaemon`].
@@ -126,6 +174,7 @@ pub struct VhostUserDaemon<T: VhostUserBackend> {
     handler: Arc<Mutex<VhostUserHandler<T>>>,
     main_thread: Option<thread::JoinHandle<Result<()>>>,
     conn_state: Option<Arc<ConnectionState>>,
+    worker_monitor: Arc<WorkerMonitor>,
 }
 
 impl<T> VhostUserDaemon<T>
@@ -144,20 +193,22 @@ where
         backend: T,
         atomic_mem: GuestMemoryAtomic<GuestMemoryMmap<T::Bitmap>>,
     ) -> Result<Self> {
-        let handler = Arc::new(Mutex::new(
-            VhostUserHandler::new(backend, atomic_mem).map_err(Error::NewVhostUserHandler)?,
-        ));
+        let handler =
+            VhostUserHandler::new(backend, atomic_mem).map_err(Error::NewVhostUserHandler)?;
+        let worker_monitor = handler.worker_monitor();
 
         Ok(VhostUserDaemon {
             name,
-            handler,
+            handler: Arc::new(Mutex::new(handler)),
             main_thread: None,
             conn_state: None,
+            worker_monitor,
         })
     }
 
     fn reset_connection_state(&mut self) {
         self.conn_state = None;
+        self.worker_monitor.detach();
     }
 
     /// Run a dedicated thread handling all requests coming through the socket.
@@ -176,8 +227,10 @@ where
             shutdown_requested: AtomicBool::new(false),
         });
 
+        self.worker_monitor.attach(state.clone())?;
+
         let thread_state = state.clone();
-        let handle = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name(self.name.clone())
             .spawn(move || {
                 let result = loop {
@@ -187,8 +240,14 @@ where
                 };
                 let _ = thread_state.conn.shutdown(Shutdown::Both);
                 result
-            })
-            .map_err(Error::StartDaemon)?;
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.worker_monitor.detach();
+                return Err(Error::StartDaemon(e));
+            }
+        };
 
         self.conn_state = Some(state);
         self.main_thread = Some(handle);
@@ -201,6 +260,7 @@ where
     /// that should be terminating once the other end of the socket (the VMM)
     /// hangs up.
     pub fn start_client(&mut self, socket_path: &str) -> Result<()> {
+        self.worker_monitor.check()?;
         let backend_handler = BackendReqHandler::connect(socket_path, self.handler.clone())
             .map_err(Error::CreateBackendReqHandler)?;
         self.start_daemon(backend_handler)
@@ -215,6 +275,7 @@ where
     /// *Note:* A convenience function [VhostUserDaemon::serve] exists that
     /// may be a better option than this for simple use-cases.
     pub fn start(&mut self, listener: &mut Listener) -> Result<()> {
+        self.worker_monitor.check()?;
         let mut backend_listener = BackendListener::new(listener, self.handler.clone())
             .map_err(Error::CreateBackendListener)?;
         let backend_handler = self.accept(&mut backend_listener)?;
@@ -236,6 +297,9 @@ where
 
     /// Wait for the thread handling the vhost-user socket connection to terminate.
     ///
+    /// Returns [`Error::VringWorker`] if a vring worker thread stopped on an error, which also
+    /// closes the connection.
+    ///
     /// *Note:* A convenience function [VhostUserDaemon::serve] exists that
     /// may be a better option than this for simple use-cases.
     pub fn wait(&mut self) -> Result<()> {
@@ -256,6 +320,7 @@ where
             Err(Error::HandleRequest(_)) if shutdown_requested() => Ok(()),
             Err(error) => Err(error),
         };
+        let result = self.worker_monitor.check().and(result);
 
         self.reset_connection_state();
 
@@ -287,6 +352,9 @@ where
     ///
     /// Internal `Err` results that indicate a device disconnect will be treated
     /// as success and `Ok(())` will be returned in those cases.
+    ///
+    /// [`Error::VringWorker`] is returned if a vring worker thread stopped on an
+    /// error.
     ///
     /// *Note:* See [VhostUserDaemon::start] and [VhostUserDaemon::wait] if you
     /// need more flexibility.
@@ -335,10 +403,14 @@ mod tests {
     use super::backend::tests::MockVhostBackend;
     use super::*;
     use libc::EAGAIN;
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Barrier;
     use std::time::Duration;
     use vm_memory::{GuestAddress, GuestMemoryAtomic, GuestMemoryMmap};
+    use vmm_sys_util::epoll::EventSet;
+    use vmm_sys_util::event::{new_event_consumer_and_notifier, EventFlag};
 
     #[test]
     fn test_new_daemon() {
@@ -406,6 +478,36 @@ mod tests {
             daemon.wait().unwrap_err();
             daemon.wait().unwrap();
         });
+    }
+
+    #[test]
+    fn test_daemon_reports_worker_failure() {
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x100000), 0x10000)]).unwrap(),
+        );
+        let backend = Arc::new(Mutex::new(MockVhostBackend::new()));
+        backend.lock().unwrap().set_fail_events(true);
+        let mut daemon = VhostUserDaemon::new("test".to_owned(), backend, mem).unwrap();
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("socket");
+        let mut listener = Listener::new(&path, false).unwrap();
+        let mut frontend = UnixStream::connect(&path).unwrap();
+        daemon.start(&mut listener).unwrap();
+
+        let (consumer, notifier) = new_event_consumer_and_notifier(EventFlag::empty()).unwrap();
+        daemon.get_epoll_handlers()[0]
+            .register_listener(consumer.as_raw_fd(), EventSet::IN, 3)
+            .unwrap();
+        notifier.notify().unwrap();
+
+        assert!(matches!(daemon.wait(), Err(Error::VringWorker(_))));
+        assert_eq!(frontend.read(&mut [0u8; 1]).unwrap(), 0);
+
+        assert!(matches!(
+            daemon.start(&mut listener),
+            Err(Error::VringWorker(_))
+        ));
     }
 
     #[test]

@@ -37,10 +37,10 @@ use vm_memory::{
 use vmm_sys_util::epoll::EventSet;
 
 use super::backend::VhostUserBackend;
+use super::event_loop::VringEpollError;
 use super::event_loop::VringEpollHandler;
-use super::event_loop::{VringEpollError, VringEpollResult};
 use super::vring::VringT;
-use super::GM;
+use super::{WorkerMonitor, GM};
 
 // vhost in the kernel usually supports 509 mem slots.
 // The 509 used to be the KVM limit, it supported 512, but 3 were used
@@ -109,7 +109,8 @@ pub struct VhostUserHandler<T: VhostUserBackend> {
     // memory mapped while postcopy is listening, published once the frontend acks it
     #[cfg(feature = "postcopy")]
     pending_mem: Option<GuestMemoryMmap<T::Bitmap>>,
-    worker_threads: Vec<thread::JoinHandle<VringEpollResult<()>>>,
+    worker_threads: Vec<thread::JoinHandle<()>>,
+    worker_monitor: Arc<WorkerMonitor>,
 }
 
 // Ensure VhostUserHandler: Clone + Send + Sync + 'static.
@@ -133,6 +134,7 @@ where
 
         let mut handlers = Vec::new();
         let mut worker_threads = Vec::new();
+        let worker_monitor = Arc::new(WorkerMonitor::default());
         for (thread_id, queues_mask) in queues_per_thread.iter().enumerate() {
             let mut thread_vrings = Vec::new();
             for (index, vring) in vrings.iter().enumerate() {
@@ -146,9 +148,15 @@ where
                     .map_err(VhostUserHandlerError::CreateEpollHandler)?,
             );
             let handler2 = handler.clone();
+            let monitor = worker_monitor.clone();
             let worker_thread = thread::Builder::new()
                 .name("vring_worker".to_string())
-                .spawn(move || handler2.run())
+                .spawn(move || {
+                    if let Err(e) = handler2.run() {
+                        error!("vring worker failed: {e}");
+                        monitor.worker_failed(e);
+                    }
+                })
                 .map_err(VhostUserHandlerError::SpawnVringWorker)?;
 
             handlers.push(handler);
@@ -173,11 +181,16 @@ where
             #[cfg(feature = "postcopy")]
             pending_mem: None,
             worker_threads,
+            worker_monitor,
         })
     }
 }
 
 impl<T: VhostUserBackend> VhostUserHandler<T> {
+    pub(crate) fn worker_monitor(&self) -> Arc<WorkerMonitor> {
+        self.worker_monitor.clone()
+    }
+
     pub(crate) fn send_exit_event(&self) {
         for handler in self.handlers.iter() {
             handler.send_exit_event();
