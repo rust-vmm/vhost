@@ -403,10 +403,14 @@ mod tests {
     use super::backend::tests::MockVhostBackend;
     use super::*;
     use libc::EAGAIN;
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Barrier;
     use std::time::Duration;
     use vm_memory::{GuestAddress, GuestMemoryAtomic, GuestMemoryMmap};
+    use vmm_sys_util::epoll::EventSet;
+    use vmm_sys_util::event::{new_event_consumer_and_notifier, EventFlag};
 
     #[test]
     fn test_new_daemon() {
@@ -474,6 +478,36 @@ mod tests {
             daemon.wait().unwrap_err();
             daemon.wait().unwrap();
         });
+    }
+
+    #[test]
+    fn test_daemon_reports_worker_failure() {
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x100000), 0x10000)]).unwrap(),
+        );
+        let backend = Arc::new(Mutex::new(MockVhostBackend::new()));
+        backend.lock().unwrap().set_fail_events(true);
+        let mut daemon = VhostUserDaemon::new("test".to_owned(), backend, mem).unwrap();
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("socket");
+        let mut listener = Listener::new(&path, false).unwrap();
+        let mut frontend = UnixStream::connect(&path).unwrap();
+        daemon.start(&mut listener).unwrap();
+
+        let (consumer, notifier) = new_event_consumer_and_notifier(EventFlag::empty()).unwrap();
+        daemon.get_epoll_handlers()[0]
+            .register_listener(consumer.as_raw_fd(), EventSet::IN, 3)
+            .unwrap();
+        notifier.notify().unwrap();
+
+        assert!(matches!(daemon.wait(), Err(Error::VringWorker(_))));
+        assert_eq!(frontend.read(&mut [0u8; 1]).unwrap(), 0);
+
+        assert!(matches!(
+            daemon.start(&mut listener),
+            Err(Error::VringWorker(_))
+        ));
     }
 
     #[test]
